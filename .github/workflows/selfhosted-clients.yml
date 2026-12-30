@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag name (e.g. selfhosted-v1)'
+        description: 'Release tag name (e.g. selfhosted-v2)'
         required: true
         default: 'selfhosted-latest'
       build_windows:
@@ -46,6 +46,12 @@ on:
         required: false
       ANDROID_KEY_PASSWORD:
         required: false
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+      TAURI_SIGNING_PUBLIC_KEY:
+        required: false
 
 permissions:
   contents: write
@@ -56,22 +62,27 @@ jobs:
     outputs:
       release_tag: ${{ steps.rel.outputs.release_tag }}
       release_version: ${{ steps.rel.outputs.release_version }}
+      pub_date: ${{ steps.rel.outputs.pub_date }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
-      - name: Create or update GitHub Release
+      - name: Compute version and create GitHub Release
         id: rel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${{ inputs.release_tag }}"
-          ver="$(node -p "require('./apps/readest-app/package.json').version")"
+          base="$(node -p "require('./apps/readest-app/package.json').version")"
+          stamp="$(TZ=Asia/Shanghai date +%Y%m%d%H)"
+          ver="${base}-${stamp}"
+          pub_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
           echo "release_version=$ver" >> "$GITHUB_OUTPUT"
+          echo "pub_date=$pub_date" >> "$GITHUB_OUTPUT"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --title "Readest Self-Hosted $tag (v$ver)" \
-              --notes "Self-hosted build with SELF_HOSTED=true unlocked."
+              --notes "Self-hosted build v$ver (SELF_HOSTED=true unlocked, self-signed in-app updater)."
           fi
 
   build-clients:
@@ -172,10 +183,12 @@ jobs:
           NEXT_PUBLIC_API_BASE_URL=${{ secrets.NEXT_PUBLIC_API_BASE_URL }}
           NEXT_PUBLIC_NODE_BASE_URL=${{ secrets.NEXT_PUBLIC_API_BASE_URL }}
           NEXT_PUBLIC_STORAGE_FIXED_QUOTA=53687091200
+          NEXT_PUBLIC_UPDATER_BASE_URL=https://github.com/${{ github.repository }}/releases/latest/download
+          NEXT_PUBLIC_UPDATER_PUBKEY=${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           EOF
           cp apps/readest-app/.env.local .env.local
 
-      - name: Build and upload Android FOSS APK
+      - name: Build, sign, and upload Android FOSS APK
         if: ${{ matrix.enabled && matrix.id == 'android' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -183,13 +196,19 @@ jobs:
           ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          ver="${{ needs.prepare-release.outputs.release_version }}"
+          tag="${{ needs.prepare-release.outputs.release_tag }}"
           cd apps/readest-app
           rm -rf src-tauri/gen/android
           pnpm tauri android init
           pnpm tauri icon ../../data/icons/readest-book.png
           git checkout .
           scripts/fetch-neutts-android.sh
+          node -e "const f='package.json';const j=require('./'+f);j.version=process.argv[1];require('fs').writeFileSync(f,JSON.stringify(j,null,2)+'\n')" "$ver"
 
           pushd src-tauri/gen/android
           if [ -n "$ANDROID_KEY_BASE64" ]; then
@@ -198,7 +217,6 @@ jobs:
             base64 -d <<< "$ANDROID_KEY_BASE64" > "$RUNNER_TEMP/keystore.jks"
             echo "storeFile=$RUNNER_TEMP/keystore.jks" >> keystore.properties
           else
-            echo "::notice::No ANDROID_KEY_BASE64 secret set; generating ephemeral self-signed keystore."
             keytool -genkeypair -v -keystore "$RUNNER_TEMP/keystore.jks" \
               -storepass readest-selfhosted -keypass readest-selfhosted \
               -alias readest -keyalg RSA -keysize 2048 -validity 10000 \
@@ -208,35 +226,125 @@ jobs:
           popd
 
           pnpm tauri android build -t aarch64
-          ver="${{ needs.prepare-release.outputs.release_version }}"
-          apk="Readest_${ver}_selfhosted_arm64_foss.apk"
+          apk="Readest_${ver}_arm64.apk"
           cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "$apk"
-          gh release upload "${{ needs.prepare-release.outputs.release_tag }}" "$apk" --clobber
+          gh release upload "$tag" "$apk" --clobber
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            pnpm tauri signer sign "$apk"
+            gh release upload "$tag" "${apk}.sig" --clobber
+            mkdir -p ../../updater-fragments
+            node -e "const fs=require('fs');const sig=fs.readFileSync(process.argv[1],'utf8').trim();fs.writeFileSync('../../updater-fragments/android-arm64.json',JSON.stringify({'android-arm64':{signature:sig,url:process.argv[2]}},null,2));" \
+              "${apk}.sig" "https://github.com/${{ github.repository }}/releases/download/${tag}/${apk}"
+          fi
 
-      - name: Build and upload Desktop bundle (Windows / macOS)
+      - name: Build, sign, and upload Desktop bundle (Windows / macOS)
         if: ${{ matrix.enabled && matrix.id != 'android' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NODE_OPTIONS: '--max-old-space-size=8192'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
         run: |
+          set -euo pipefail
+          ver="${{ needs.prepare-release.outputs.release_version }}"
+          tag="${{ needs.prepare-release.outputs.release_tag }}"
           cd apps/readest-app
+          node -e "const f='package.json';const j=require('./'+f);j.version=process.argv[1];require('fs').writeFileSync(f,JSON.stringify(j,null,2)+'\n')" "$ver"
+
+          updater_cfg="src-tauri/tauri.selfhosted-updater.conf.json"
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "$TAURI_SIGNING_PUBLIC_KEY" ]; then
+            node -e "const fs=require('fs');fs.writeFileSync(process.argv[1],JSON.stringify({bundle:{createUpdaterArtifacts:true},plugins:{updater:{pubkey:process.argv[2],endpoints:[process.argv[3]]}}},null,2));" \
+              "$updater_cfg" "$TAURI_SIGNING_PUBLIC_KEY" "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
+          else
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$updater_cfg"
+          fi
+
           if [ "${{ matrix.id }}" = "windows" ]; then
-            pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+            pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config "$updater_cfg"
             search_dir="../../target/x86_64-pc-windows-msvc/release/bundle/nsis"
             pattern="*.exe"
+            platform_key="windows-x86_64"
           else
-            pnpm tauri build --target aarch64-apple-darwin --bundles dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+            pnpm tauri build --target aarch64-apple-darwin --bundles dmg --config "$updater_cfg"
             search_dir="../../target/aarch64-apple-darwin/release/bundle/dmg"
             pattern="*.dmg"
+            platform_key="darwin-aarch64"
           fi
+
           uploaded=0
+          mkdir -p ../../updater-fragments
           while IFS= read -r f; do
-            echo "Uploading $f"
-            gh release upload "${{ needs.prepare-release.outputs.release_tag }}" "$f" --clobber
+            fname="$(basename "$f")"
+            echo "Uploading $fname"
+            gh release upload "$tag" "$f" --clobber
+            if [ -f "${f}.sig" ]; then
+              gh release upload "$tag" "${f}.sig" --clobber
+              node -e "const fs=require('fs');const sig=fs.readFileSync(process.argv[1],'utf8').trim();fs.writeFileSync('../../updater-fragments/'+process.argv[2]+'.json',JSON.stringify({[process.argv[2]]:{signature:sig,url:process.argv[3]}},null,2));" \
+                "${f}.sig" "$platform_key" "https://github.com/${{ github.repository }}/releases/download/${tag}/${fname}"
+            fi
             uploaded=$((uploaded + 1))
           done < <(find "$search_dir" -maxdepth 1 -name "$pattern")
           if [ "$uploaded" -eq 0 ]; then
             echo "::error::No desktop bundle artifact found in $search_dir matching $pattern"
             exit 1
+          fi
+
+      - name: Upload updater manifest fragment
+        if: ${{ matrix.enabled }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-fragment-${{ matrix.id }}
+          path: updater-fragments/*.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+  publish-manifest:
+    needs: [prepare-release, build-clients]
+    if: ${{ always() && needs.prepare-release.result == 'success' && (needs.build-clients.result == 'success' || needs.build-clients.result == 'failure') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download updater fragments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: updater-fragment-*
+          path: updater-fragments
+          merge-multiple: true
+
+      - name: Assemble and publish latest.json + release-notes.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          PUB_DATE: ${{ needs.prepare-release.outputs.pub_date }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = "updater-fragments";
+            const platforms = {};
+            if (fs.existsSync(dir)) {
+              for (const f of fs.readdirSync(dir)) {
+                if (f.endsWith(".json")) {
+                  Object.assign(platforms, JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+                }
+              }
+            }
+            if (Object.keys(platforms).length === 0) {
+              console.log("No signed updater fragments found; skipping latest.json.");
+              process.exit(0);
+            }
+            const ver = process.env.RELEASE_VERSION;
+            const tag = process.env.RELEASE_TAG;
+            const notes = `Readest Self-Hosted ${tag} (v${ver})`;
+            const latest = { version: ver, notes, pub_date: process.env.PUB_DATE, platforms };
+            fs.writeFileSync("latest.json", JSON.stringify(latest, null, 2) + "\n");
+            fs.writeFileSync("release-notes.json", JSON.stringify([{ version: ver, date: process.env.PUB_DATE, notes }], null, 2) + "\n");
+          '
+          if [ -f latest.json ]; then
+            cat latest.json
+            gh release upload "$RELEASE_TAG" latest.json release-notes.json -R "${{ github.repository }}" --clobber
+            gh release edit "$RELEASE_TAG" -R "${{ github.repository }}" --latest
           fi
