@@ -1,0 +1,43 @@
+# Docker Compose overlay for single-domain HTTPS self-hosting with Caddy.
+# Run from repo root:
+#   docker compose --env-file docker/.env -f docker/compose.yaml -f deploy/self-hosted/compose.caddy.yaml up -d
+
+services:
+  caddy:
+    container_name: readest-caddy
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN}
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME:-readest-files}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - client
+      - kong
+      - minio
+
+  # Keep internal backend ports bound to loopback on a public VPS.
+  client:
+    image: ${READEST_IMAGE:-ghcr.io/tuoni7803-ai/readest:latest}
+    ports: !reset
+      - "127.0.0.1:3000:3000"
+
+  kong:
+    ports: !reset
+      - "127.0.0.1:${KONG_HTTP_PORT:-8000}:8000/tcp"
+
+  minio:
+    ports: !reset
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+
+volumes:
+  caddy-data:
+  caddy-config:

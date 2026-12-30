@@ -17,6 +17,7 @@ import { useAvailablePlans } from '@/hooks/useAvailablePlans';
 import type { PlanType } from '@/types/quota';
 import type { GiftCardsResponse, GiftPrice } from '@/types/gift';
 import { navigateBackFromProfile } from '@/utils/nav';
+import { isSelfHosted } from '@/utils/access';
 import { eventDispatcher } from '@/utils/event';
 import { isTauriAppPlatform } from '@/services/environment';
 import { getPlanDetails, shouldUseBillingPortal } from './utils/plan';
@@ -69,6 +70,7 @@ const ProfilePage = () => {
   const router = useAppRouter();
   const { appService } = useEnv();
   const { token, user, refresh } = useAuth();
+  const selfHosted = isSelfHosted();
   const { safeAreaInsets, isRoundedWindow } = useThemeStore();
 
   const [loading, setLoading] = useState(false);
@@ -158,7 +160,7 @@ const ProfilePage = () => {
   // what sets the plan, for the plan cards and Manage Subscription.
   const signedIn = !!(user && token);
   useEffect(() => {
-    if (!signedIn) return;
+    if (!signedIn || selfHosted) return;
     const claimThenLoad = async () => {
       try {
         if ((await claimGiftCards()) > 0) await refresh();
@@ -168,7 +170,7 @@ const ProfilePage = () => {
       await loadGiftInfo();
     };
     void claimThenLoad();
-  }, [signedIn, refresh, loadGiftInfo]);
+  }, [signedIn, selfHosted, refresh, loadGiftInfo]);
 
   const handleGiftPlanChanged = useCallback(() => {
     void refresh();
@@ -185,7 +187,7 @@ const ProfilePage = () => {
   const [giftPrices, setGiftPrices] = useState<GiftPrice[]>([]);
   const giftsThroughIAP = appService?.hasIAP;
   useEffect(() => {
-    if (giftsThroughIAP === undefined) return;
+    if (selfHosted || giftsThroughIAP === undefined) return;
     let stale = false;
     fetchGiftPrices(giftsThroughIAP)
       .then((next) => {
@@ -195,10 +197,11 @@ const ProfilePage = () => {
     return () => {
       stale = true;
     };
-  }, [giftsThroughIAP]);
+  }, [selfHosted, giftsThroughIAP]);
 
   const { availablePlans, iapAvailable } = useAvailablePlans({
     hasIAP: appService?.hasIAP || false,
+    enabled: !selfHosted,
     onError: useCallback(
       (message: string) => {
         eventDispatcher.dispatch('toast', {
@@ -534,39 +537,43 @@ const ProfilePage = () => {
                   </div>
                 ) : (
                   <>
-                    <div className='flex flex-col gap-y-8 px-2 sm:px-6'>
-                      <PlansComparison
-                        availablePlans={availablePlans}
-                        userPlan={userProfilePlan}
-                        customizationPurchased={customizationPurchased}
-                        gift={gift}
-                        giftPrices={giftPrices}
-                        onSubscribe={buyThroughIAP ? handleIAPSubscribe : handleStripeSubscribe}
-                        onGiftCard={handleGiftCard}
-                      />
-                    </div>
-                    <div className='px-6'>
-                      <PlansFaq />
-                    </div>
+                    {!selfHosted && (
+                      <>
+                        <div className='flex flex-col gap-y-8 px-2 sm:px-6'>
+                          <PlansComparison
+                            availablePlans={availablePlans}
+                            userPlan={userProfilePlan}
+                            customizationPurchased={customizationPurchased}
+                            gift={gift}
+                            giftPrices={giftPrices}
+                            onSubscribe={buyThroughIAP ? handleIAPSubscribe : handleStripeSubscribe}
+                            onGiftCard={handleGiftCard}
+                          />
+                        </div>
+                        <div className='px-6'>
+                          <PlansFaq />
+                        </div>
+                      </>
+                    )}
                     <div className='flex flex-col gap-y-8 px-6'>
                       <AccountActions
                         userEmail={userEmail}
                         planName={_(userPlanDetails.name)}
                         userPlan={userProfilePlan}
                         customizationPurchased={customizationPurchased}
-                        iapAvailable={iapAvailable}
-                        giftOnly={giftInfo?.giftOnly}
+                        iapAvailable={selfHosted ? false : iapAvailable}
+                        giftOnly={selfHosted || giftInfo?.giftOnly}
                         onLogout={handleLogout}
                         onResetPassword={handleResetPassword}
                         onUpdateEmail={handleUpdateEmail}
                         onConfirmDelete={handleDeleteWithMessage}
                         onConfirmDeleteAllBooks={handleDeleteAllBooksWithMessage}
-                        onRestorePurchase={handleIAPRestorePurchase}
-                        onManageSubscription={handleManageSubscription}
+                        onRestorePurchase={selfHosted ? undefined : handleIAPRestorePurchase}
+                        onManageSubscription={selfHosted ? undefined : handleManageSubscription}
                         onManageStorage={handleManageStorage}
                         onManageSharedLinks={handleManageSharedLinks}
                         onManageSync={handleManageSync}
-                        onRedeemGiftCard={handleRedeemGiftCard}
+                        onRedeemGiftCard={selfHosted ? undefined : handleRedeemGiftCard}
                       />
                     </div>
                   </>

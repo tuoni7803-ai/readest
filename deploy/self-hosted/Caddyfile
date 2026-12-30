@@ -1,0 +1,28 @@
+# Single-origin automatic HTTPS reverse proxy for Readest self-hosted stack.
+# Serves Next.js app/API, Supabase Kong (/auth/v1, /rest/v1), and MinIO bucket
+# under one HTTPS domain so both web and Tauri clients avoid CORS issues.
+
+{$DOMAIN} {
+	# Supabase Auth & PostgREST via Kong
+	handle /auth/v1/* {
+		reverse_proxy kong:8000
+	}
+	handle /rest/v1/* {
+		reverse_proxy kong:8000
+	}
+
+	# MinIO presigned S3 object uploads/downloads (path-style bucket route).
+	# Preserving the public Host header is required for presigned signature verification.
+	handle /{$S3_BUCKET_NAME:readest-files}/* {
+		reverse_proxy minio:9000 {
+			header_up Host {host}
+			flush_interval -1
+		}
+	}
+
+	# Readest Next.js web client & API routes
+	handle {
+		encode zstd gzip
+		reverse_proxy client:3000
+	}
+}

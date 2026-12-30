@@ -1,0 +1,212 @@
+name: Build Self-Hosted Clients
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (e.g. selfhosted-v1)'
+        required: true
+        default: 'selfhosted-latest'
+      build_windows:
+        description: 'Build Windows x64 installer (.exe)'
+        type: boolean
+        default: true
+      build_macos:
+        description: 'Build macOS Apple Silicon (.dmg)'
+        type: boolean
+        default: true
+      build_android:
+        description: 'Build Android arm64 FOSS (.apk)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.rel.outputs.release_tag }}
+      release_version: ${{ steps.rel.outputs.release_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create or update GitHub Release
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${{ inputs.release_tag }}"
+          ver="$(node -p "require('./apps/readest-app/package.json').version")"
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release_version=$ver" >> "$GITHUB_OUTPUT"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --title "Readest Self-Hosted $tag (v$ver)" \
+              --notes "Self-hosted build with SELF_HOSTED=true unlocked."
+          fi
+
+  build-clients:
+    needs: prepare-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows
+            os: windows-latest
+            arch: x64
+            rust_target: x86_64-pc-windows-msvc
+            enabled: ${{ inputs.build_windows }}
+          - id: macos
+            os: macos-latest
+            arch: aarch64
+            rust_target: aarch64-apple-darwin
+            enabled: ${{ inputs.build_macos }}
+          - id: android
+            os: ubuntu-latest
+            arch: arm64
+            rust_target: aarch64-linux-android
+            enabled: ${{ inputs.build_android }}
+    steps:
+      - name: Skip disabled target
+        if: ${{ !matrix.enabled }}
+        run: echo "Skipping ${{ matrix.id }} as requested."
+
+      - uses: actions/checkout@v4
+        if: ${{ matrix.enabled }}
+        with:
+          submodules: recursive
+
+      - name: Setup pnpm
+        if: ${{ matrix.enabled }}
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        if: ${{ matrix.enabled }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Java (Android)
+        if: ${{ matrix.enabled && matrix.id == 'android' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Android SDK (Android)
+        if: ${{ matrix.enabled && matrix.id == 'android' }}
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install Android NDK (Android)
+        if: ${{ matrix.enabled && matrix.id == 'android' }}
+        run: sdkmanager "ndk;28.2.13676358"
+
+      - name: Install dependencies
+        if: ${{ matrix.enabled }}
+        run: pnpm install --frozen-lockfile --prefer-offline
+
+      - name: Setup vendors (pdfjs & simplecc)
+        if: ${{ matrix.enabled }}
+        run: pnpm --filter @readest/readest-app setup-vendors
+
+      - name: Install Rust stable
+        if: ${{ matrix.enabled }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Allow long paths on Windows
+        if: ${{ matrix.enabled && matrix.id == 'windows' }}
+        run: git config --global core.longpaths true
+
+      - name: Rust cache
+        if: ${{ matrix.enabled }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: selfhosted-${{ matrix.id }}-${{ matrix.arch }}
+
+      - name: Write self-hosted .env.local
+        if: ${{ matrix.enabled }}
+        shell: bash
+        run: |
+          cat > apps/readest-app/.env.local <<'EOF'
+          NEXT_PUBLIC_APP_PLATFORM=tauri
+          NEXT_PUBLIC_SELF_HOSTED=true
+          NEXT_PUBLIC_SUPABASE_URL=${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          NEXT_PUBLIC_SUPABASE_ANON_KEY=${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+          NEXT_PUBLIC_API_BASE_URL=${{ secrets.NEXT_PUBLIC_API_BASE_URL }}
+          NEXT_PUBLIC_NODE_BASE_URL=${{ secrets.NEXT_PUBLIC_API_BASE_URL }}
+          NEXT_PUBLIC_STORAGE_FIXED_QUOTA=53687091200
+          EOF
+          cp apps/readest-app/.env.local .env.local
+
+      - name: Build and upload Android FOSS APK
+        if: ${{ matrix.enabled && matrix.id == 'android' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd apps/readest-app
+          rm -rf src-tauri/gen/android
+          pnpm tauri android init
+          pnpm tauri icon ../../data/icons/readest-book.png
+          git checkout .
+          scripts/fetch-neutts-android.sh
+
+          pushd src-tauri/gen/android
+          if [ -n "$ANDROID_KEY_BASE64" ]; then
+            echo "keyAlias=${ANDROID_KEY_ALIAS}" > keystore.properties
+            echo "password=${ANDROID_KEY_PASSWORD}" >> keystore.properties
+            base64 -d <<< "$ANDROID_KEY_BASE64" > "$RUNNER_TEMP/keystore.jks"
+            echo "storeFile=$RUNNER_TEMP/keystore.jks" >> keystore.properties
+          else
+            echo "::notice::No ANDROID_KEY_BASE64 secret set; generating ephemeral self-signed keystore."
+            keytool -genkeypair -v -keystore "$RUNNER_TEMP/keystore.jks" \
+              -storepass readest-selfhosted -keypass readest-selfhosted \
+              -alias readest -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Readest Self-Hosted, OU=SelfHosted, O=Readest, L=Local, ST=Local, C=US"
+            printf "keyAlias=readest\npassword=readest-selfhosted\nstoreFile=%s/keystore.jks\n" "$RUNNER_TEMP" > keystore.properties
+          fi
+          popd
+
+          pnpm tauri android build -t aarch64
+          ver="${{ needs.prepare-release.outputs.release_version }}"
+          apk="Readest_${ver}_selfhosted_arm64_foss.apk"
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "$apk"
+          gh release upload "${{ needs.prepare-release.outputs.release_tag }}" "$apk" --clobber
+
+      - name: Build and upload Desktop bundle (Windows / macOS)
+        if: ${{ matrix.enabled && matrix.id != 'android' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_OPTIONS: '--max-old-space-size=8192'
+        run: |
+          cd apps/readest-app
+          if [ "${{ matrix.id }}" = "windows" ]; then
+            pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+            search_dir="../../target/x86_64-pc-windows-msvc/release/bundle/nsis"
+            pattern="*.exe"
+          else
+            pnpm tauri build --target aarch64-apple-darwin --bundles dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+            search_dir="../../target/aarch64-apple-darwin/release/bundle/dmg"
+            pattern="*.dmg"
+          fi
+          uploaded=0
+          while IFS= read -r f; do
+            echo "Uploading $f"
+            gh release upload "${{ needs.prepare-release.outputs.release_tag }}" "$f" --clobber
+            uploaded=$((uploaded + 1))
+          done < <(find "$search_dir" -maxdepth 1 -name "$pattern")
+          if [ "$uploaded" -eq 0 ]; then
+            echo "::error::No desktop bundle artifact found in $search_dir matching $pattern"
+            exit 1
+          fi
