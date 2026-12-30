@@ -26,17 +26,21 @@ services:
   # Keep internal backend ports bound to loopback on a public VPS.
   client:
     image: ${READEST_IMAGE:-ghcr.io/tuoni7803-ai/readest:latest}
-    ports: !reset
+    ports: !override
       - "127.0.0.1:3000:3000"
 
   kong:
-    ports: !reset
+    ports: !override
       - "127.0.0.1:${KONG_HTTP_PORT:-8000}:8000/tcp"
 
   minio:
-    ports: !reset
+    image: pgsty/minio:latest
+    ports: !override
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
+
+  minio-setup:
+    image: pgsty/mc:latest
 
 volumes:
   caddy-data:

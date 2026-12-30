@@ -14,11 +14,38 @@ on:
       build_macos:
         description: 'Build macOS Apple Silicon (.dmg)'
         type: boolean
-        default: true
+        default: false
       build_android:
         description: 'Build Android arm64 FOSS (.apk)'
         type: boolean
         default: true
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      build_windows:
+        type: boolean
+        default: true
+      build_macos:
+        type: boolean
+        default: false
+      build_android:
+        type: boolean
+        default: true
+    secrets:
+      NEXT_PUBLIC_SUPABASE_URL:
+        required: true
+      NEXT_PUBLIC_SUPABASE_ANON_KEY:
+        required: true
+      NEXT_PUBLIC_API_BASE_URL:
+        required: true
+      ANDROID_KEY_BASE64:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
 
 permissions:
   contents: write
@@ -31,6 +58,8 @@ jobs:
       release_version: ${{ steps.rel.outputs.release_version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - name: Create or update GitHub Release
         id: rel
         env:
@@ -76,6 +105,7 @@ jobs:
       - uses: actions/checkout@v4
         if: ${{ matrix.enabled }}
         with:
+          ref: main
           submodules: recursive
 
       - name: Setup pnpm
